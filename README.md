@@ -15,19 +15,19 @@ Source-aware classification loss masking experiments for **YOLO11s** and **YOLO2
 
 ```text
 PNAUO/
-??? .gitignore
-??? README.md
-??? configs/
-?   ??? base.yaml
-?   ??? yolo11s/
-?   ??? yolo26s/
-??? data/                 # Gitignored dataset root (contents of PNAUO archive)
-?   ??? pnauo.yaml        # path: ., nc: 2 (0: person, 1: vehicle)
-?   ??? PP22/             # labels = 0
-?   ??? UAD/              # unified view, labels = 1
-?   ??? UADspecialist/    # specialist view, labels = 0
-??? src/                  # Config, routing, loss masking, validator, resume, bench
-??? scripts/              # Data verification, training, eval, streaming, exports
-??? notebooks/            # Read-only comparison & plotting notebooks
-??? cache/                # Gitignored resolved YAMLs & temp artifacts
-??? runs/                 # Gitignored checkpoints, logs & metrics
+├── .gitignore
+├── README.md
+├── configs/
+│   ├── base.yaml
+│   ├── yolo11s/
+│   └── yolo26s/
+├── data/                 # Gitignored dataset root (contents of PNAUO archive)
+│   ├── pnauo.yaml        # path: ., nc: 2 (0: person, 1: vehicle)
+│   ├── PP22/             # labels = 0
+│   ├── UAD/              # unified view, labels = 1
+│   └── UADspecialist/    # specialist view, labels = 0
+├── src/                  # Config, routing, loss masking, validator, resume, bench
+├── scripts/              # Data verification, training, eval, streaming, exports
+├── notebooks/            # Read-only comparison & plotting notebooks
+├── cache/                # Gitignored resolved YAMLs & temp artifacts
+└── runs/                 # Gitignored checkpoints, logs & metrics
