@@ -1,0 +1,25 @@
+inherits: ../base.yaml
+run_name: unified_alpha_0.5
+model:
+  family: yolo11s
+  weights: yolo11s.pt
+  head_type: single_head
+  nc: 2
+  names:
+    0: person
+    1: vehicle
+data:
+  yaml: data/pnauo.yaml
+  mode: unified
+  source_tag: unified_disjoint
+  source_classes:
+    pp22:
+    - 0
+    uad:
+    - 1
+  batch: 16
+  workers: 2
+masking:
+  mode: source_aware_cls
+  alpha: 0.5
+  apply_dual_head: false

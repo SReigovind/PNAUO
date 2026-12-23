@@ -1,0 +1,21 @@
+inherits: ../base.yaml
+run_name: expert_uad
+model:
+  family: yolo11s
+  weights: yolo11s.pt
+  head_type: single_head
+  nc: 1
+  names:
+    0: vehicle
+data:
+  yaml: data/UADspecialist/detrac_specialist.yaml
+  mode: expert
+  source_tag: uad_specialist
+  annotated_classes:
+  - 0
+  batch: 16
+  workers: 2
+masking:
+  mode: none
+  alpha: 1.0
+  apply_dual_head: false

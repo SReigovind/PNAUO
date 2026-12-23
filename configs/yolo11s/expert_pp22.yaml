@@ -1,0 +1,21 @@
+inherits: ../base.yaml
+run_name: expert_pp22
+model:
+  family: yolo11s
+  weights: yolo11s.pt
+  head_type: single_head
+  nc: 1
+  names:
+    0: person
+data:
+  yaml: data/PP22/pp22_pnauo.yaml
+  mode: expert
+  source_tag: pp22
+  annotated_classes:
+  - 0
+  batch: 16
+  workers: 2
+masking:
+  mode: none
+  alpha: 1.0
+  apply_dual_head: false

@@ -1,0 +1,49 @@
+project_root: .
+data_root: data
+cache_dir: cache
+runs_dir: runs
+dataset_layout:
+  unified_yaml: data/pnauo.yaml
+  pp22_yaml: data/PP22/pp22_pnauo.yaml
+  uad_specialist_yaml: data/UADspecialist/detrac_specialist.yaml
+  pp22_dir: data/PP22
+  uad_dir: data/UAD
+  uad_specialist_dir: data/UADspecialist
+training:
+  epochs: 30
+  imgsz: 640
+  batch: 16
+  workers: 2
+  amp: true
+  optimizer: AdamW
+  seed: 42
+  mosaic: 0.5
+  close_mosaic: 5
+  mixup: 0.0
+  copy_paste: 0.0
+  patience: 0
+  deterministic: true
+  autobatch: false
+loss_masking:
+  enabled: true
+  routing_priority:
+  - manifest
+  - path
+  - basename_fallback
+  strict_routing: true
+  apply_to_dual_head_branches:
+  - one2many
+  - one2one
+evaluation:
+  source_aware_test_scoring: true
+  log_unmasked_spillover: true
+  metrics:
+  - mAP50
+  - mAP75
+  - mAP50-95
+  - precision
+  - recall
+resume:
+  atomic_epoch_commits: true
+  discard_orphan_tmp: true
+  require_contiguous_epochs: true
