@@ -2,9 +2,8 @@
 """
 src/config.py
 
-Frozen configuration dataclasses and runtime YAML resolvers for PNAUO.
-Eliminates mutable module-level globals by passing explicit RunConfig instances
-into trainers, loss maskers, validators, and benchmark runners.
+Configuration dataclasses and YAML loader for PNAUO training, evaluation,
+and TUI orchestration.
 """
 
 from __future__ import annotations
@@ -13,127 +12,78 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import yaml  # type: ignore
+except ImportError as exc:  # pragma: no cover
+    raise RuntimeError("PyYAML is required to load PNAUO run configs.") from exc
 
 
-@dataclass(frozen=True)
+@dataclass
 class ModelConfig:
-    family: str
-    weights: str
-    head_type: str
-    nc: int
-    names: Dict[int, str]
+    family: str = "yolo11s"
+    weights: str = "yolo11s.pt"
+    nc: int = 2
 
 
-@dataclass(frozen=True)
+@dataclass
 class DataConfig:
-    yaml_path: Path
-    mode: str
-    source_tag: str
-    batch: int
-    workers: int
-    annotated_classes: Tuple[int, ...] = ()
-    source_classes: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
+    yaml_path: Path = Path("data/pnauo.yaml")
+    source_classes: Dict[str, List[int]] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class MaskingConfig:
-    mode: str
-    alpha: float
-    apply_dual_head: bool
-
-
-@dataclass(frozen=True)
+@dataclass
 class TrainingConfig:
-    epochs: int = 30
+    epochs: int = 50
     imgsz: int = 640
     batch: int = 16
-    workers: int = 2
-    amp: bool = True
-    optimizer: str = "AdamW"
-    seed: int = 42
-    mosaic: float = 0.5
-    close_mosaic: int = 5
-    mixup: float = 0.0
-    copy_paste: float = 0.0
-    patience: int = 0
-    deterministic: bool = True
-    autobatch: bool = False
+    workers: int = 4
+    lr0: Optional[float] = None
+    optimizer: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass
+class MaskingConfig:
+    enabled: bool = True
+    alpha: float = 1.0
+    mode: str = "cls_weight"
+    apply_dual_head: bool = True
+    apply_to_dual_head_branches: bool = True
+
+
+@dataclass
 class RunConfig:
     run_name: str
     project_root: Path
-    data_root: Path
-    cache_dir: Path
-    runs_dir: Path
-    model: ModelConfig
-    data: DataConfig
-    masking: MaskingConfig
-    training: TrainingConfig
-    routing_priority: Tuple[str, ...] = ("manifest", "path", "basename_fallback")
-    strict_routing: bool = True
-    apply_to_dual_head_branches: Tuple[str, ...] = ("one2many", "one2one")
-    source_aware_test_scoring: bool = True
-    log_unmasked_spillover: bool = True
-    atomic_epoch_commits: bool = True
-    discard_orphan_tmp: bool = True
-    require_contiguous_epochs: bool = True
+    model: ModelConfig = field(default_factory=ModelConfig)
+    data: DataConfig = field(default_factory=DataConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
+    masking: MaskingConfig = field(default_factory=MaskingConfig)
+    data_root: Path = field(default_factory=lambda: Path("data"))
+    routing_priority: Tuple[str, ...] = ("pp22", "uad")
+    strict_routing: bool = False
+    apply_to_dual_head_branches: bool = True
     config_sha256: str = ""
     dataset_sha256: str = ""
 
     @property
     def run_dir(self) -> Path:
-        return self.runs_dir / self.model.family / self.run_name
+        return self.project_root / "runs" / self.model.family / self.run_name
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.project_root / "cache"
 
 
-def _load_yaml_dict(path: Path) -> Dict[str, Any]:
-    try:
-        import yaml  # type: ignore
-
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        return dict(loaded) if isinstance(loaded, dict) else {}
-    except ImportError:
-        return json.loads(path.read_text(encoding="utf-8"))
+def _resolve_path(raw: Any, base: Path) -> Path:
+    p = Path(str(raw))
+    return p if p.is_absolute() else (base / p).resolve()
 
 
-def _dump_yaml_dict(data: Dict[str, Any], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import yaml  # type: ignore
-
-        text = yaml.safe_dump(data, sort_keys=False)
-    except ImportError:
-        text = json.dumps(data, indent=2) + "\n"
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
-
-
-def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    merged: Dict[str, Any] = dict(base)
-    for key, val in override.items():
-        if (
-            key in merged
-            and isinstance(merged[key], dict)
-            and isinstance(val, dict)
-        ):
-            merged[key] = _deep_merge(merged[key], val)
-        else:
-            merged[key] = val
-    return merged
-
-
-def _normalize_names(raw_names: Any) -> Dict[int, str]:
-    if isinstance(raw_names, dict):
-        return {int(k): str(v) for k, v in raw_names.items()}
-    if isinstance(raw_names, list):
-        return {idx: str(v) for idx, v in enumerate(raw_names)}
-    return {}
-
-
-def _sha256_file(path: Path) -> str:
+def _file_sha256(path: Path) -> str:
+    if not path.is_file():
+        return ""
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
@@ -141,44 +91,101 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def compute_dataset_digest(
-    data_root: Path,
-    extra_paths: Optional[Iterable[Path]] = None,
+def load_run_config(config_path: Path, project_root: Optional[Path] = None) -> RunConfig:
+    cfg_path = config_path.resolve()
+    root = (project_root or Path(".")).resolve()
+    raw: Dict[str, Any] = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+
+    model_raw = raw.get("model") or {}
+    data_raw = raw.get("data") or {}
+    train_raw = raw.get("training") or {}
+    mask_raw = raw.get("masking") or {}
+
+    inferred_family = str(model_raw.get("family") or cfg_path.parent.name or "yolo11s")
+    inferred_run_name = str(raw.get("run_name") or cfg_path.stem)
+
+    model_cfg = ModelConfig(
+        family=inferred_family,
+        weights=str(model_raw.get("weights") or f"{inferred_family}.pt"),
+        nc=int(model_raw.get("nc", 2)),
+    )
+
+    yaml_rel = data_raw.get("yaml_path") or data_raw.get("yaml") or "data/pnauo.yaml"
+    yaml_path = _resolve_path(yaml_rel, root)
+    source_classes_raw = data_raw.get("source_classes") or {}
+    source_classes = {
+        str(k): [int(c) for c in (v or [])]
+        for k, v in source_classes_raw.items()
+    }
+    data_cfg = DataConfig(yaml_path=yaml_path, source_classes=source_classes)
+
+    train_cfg = TrainingConfig(
+        epochs=int(train_raw.get("epochs", raw.get("epochs", 50))),
+        imgsz=int(train_raw.get("imgsz", raw.get("imgsz", 640))),
+        batch=int(train_raw.get("batch", raw.get("batch", 16))),
+        workers=int(train_raw.get("workers", raw.get("workers", 4))),
+        lr0=float(train_raw["lr0"]) if train_raw.get("lr0") is not None else None,
+        optimizer=str(train_raw["optimizer"]) if train_raw.get("optimizer") else None,
+    )
+
+    mask_enabled = bool(mask_raw.get("enabled", True))
+    alpha = float(mask_raw.get("alpha", 1.0))
+    apply_dual = bool(mask_raw.get("apply_dual_head", True))
+    apply_branches = bool(
+        mask_raw.get("apply_to_dual_head_branches", raw.get("apply_to_dual_head_branches", True))
+    )
+    mask_cfg = MaskingConfig(
+        enabled=mask_enabled,
+        alpha=alpha,
+        mode=str(mask_raw.get("mode", "cls_weight")),
+        apply_dual_head=apply_dual,
+        apply_to_dual_head_branches=apply_branches,
+    )
+
+    data_root = _resolve_path(raw.get("data_root", "data"), root)
+    priority_raw = raw.get("routing_priority") or ("pp22", "uad")
+    routing_priority = tuple(str(x) for x in priority_raw)
+
+    cfg_sha = hashlib.sha256(
+        json.dumps(raw, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    ds_sha = _file_sha256(yaml_path)
+
+    return RunConfig(
+        run_name=inferred_run_name,
+        project_root=root,
+        model=model_cfg,
+        data=data_cfg,
+        training=train_cfg,
+        masking=mask_cfg,
+        data_root=data_root,
+        routing_priority=routing_priority,
+        strict_routing=bool(raw.get("strict_routing", False)),
+        apply_to_dual_head_branches=apply_branches,
+        config_sha256=cfg_sha,
+        dataset_sha256=ds_sha,
+    )
+
+
+def _resolve_split_target(
+    val: str,
+    yaml_dir: Path,
+    base_dir: Path,
+    project_root: Path,
 ) -> str:
-    """Deterministic digest over dataset YAMLs and manifest files under data/."""
-    candidates: List[Path] = []
-    for rel in (
-        Path("pnauo.yaml"),
-        Path("PP22/pp22_pnauo.yaml"),
-        Path("UAD/detrac_pnauo.yaml"),
-        Path("UADspecialist/detrac_specialist.yaml"),
-    ):
-        p = data_root / rel
-        if p.is_file():
-            candidates.append(p)
-
-    for sub in ("PP22/manifests", "UAD/manifests"):
-        mdir = data_root / sub
-        if mdir.is_dir():
-            candidates.extend(sorted(mdir.rglob("*")))
-
-    if extra_paths:
-        for p in extra_paths:
-            if p.is_file():
-                candidates.append(p)
-
-    h = hashlib.sha256()
-    seen = set()
-    for p in sorted(set(candidates)):
-        rp = p.resolve()
-        if rp in seen or not rp.is_file():
-            continue
-        seen.add(rp)
-        h.update(str(rp.relative_to(data_root.resolve())).encode("utf-8"))
-        h.update(b"\0")
-        h.update(_sha256_file(rp).encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()
+    p = Path(val)
+    if p.is_absolute():
+        return str(p)
+    candidates = [
+        (base_dir / p).resolve(),
+        (yaml_dir / p).resolve(),
+        (project_root / p).resolve(),
+        (project_root / "data" / p).resolve(),
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return str((base_dir / p).resolve())
 
 
 def resolve_dataset_yaml_to_cache(
@@ -186,156 +193,38 @@ def resolve_dataset_yaml_to_cache(
     cache_dir: Path,
     run_name: str,
     model_family: str,
+    project_root: Optional[Path] = None,
 ) -> Path:
-    """
-    Resolve a dataset YAML whose `path` is `.` (or relative to itself) into a
-    cached YAML with an explicit absolute `path`, preventing Ultralytics CWD bugs.
-    """
-    dataset_yaml = dataset_yaml.resolve()
-    raw = _load_yaml_dict(dataset_yaml)
-    dataset_dir = dataset_yaml.parent
+    """Write a cached dataset YAML with absolute paths so Ultralytics never falls back to project_root."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if not dataset_yaml.is_file():
+        return dataset_yaml
 
-    raw_path = raw.get("path", ".")
-    path_obj = Path(str(raw_path))
-    if not path_obj.is_absolute():
-        resolved_root = (dataset_dir / path_obj).resolve()
+    yaml_dir = dataset_yaml.resolve().parent
+    root = (project_root or yaml_dir.parent).resolve()
+    data = yaml.safe_load(dataset_yaml.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        return dataset_yaml
+
+    raw_path = data.get("path")
+    if raw_path:
+        p = Path(str(raw_path))
+        if p.is_absolute():
+            base_dir = p.resolve()
+        elif (yaml_dir / p).exists():
+            base_dir = (yaml_dir / p).resolve()
+        else:
+            base_dir = (root / p).resolve()
     else:
-        resolved_root = path_obj.resolve()
+        base_dir = yaml_dir
 
-    resolved_payload = dict(raw)
-    resolved_payload["path"] = str(resolved_root)
+    data["path"] = str(base_dir)
 
-    out_path = cache_dir / "resolved_yamls" / model_family / run_name / dataset_yaml.name
-    _dump_yaml_dict(resolved_payload, out_path)
+    for split_key in ("train", "val", "test"):
+        val = data.get(split_key)
+        if isinstance(val, str) and val:
+            data[split_key] = _resolve_split_target(val, yaml_dir, base_dir, root)
+
+    out_path = cache_dir / f"dataset_{model_family}_{run_name}.yaml"
+    out_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return out_path
-
-
-def load_run_config(config_path: Path, project_root: Optional[Path] = None) -> RunConfig:
-    """Load a run YAML, merge its inherited base YAML, and build a frozen RunConfig."""
-    cfg_path = config_path.resolve()
-    raw_cfg = _load_yaml_dict(cfg_path)
-
-    merged: Dict[str, Any] = {}
-    inherits = raw_cfg.get("inherits")
-    if inherits:
-        base_path = (cfg_path.parent / str(inherits)).resolve()
-        if base_path.is_file():
-            merged = _deep_merge(merged, _load_yaml_dict(base_path))
-    merged = _deep_merge(merged, raw_cfg)
-
-    root = (
-        project_root.resolve()
-        if project_root is not None
-        else (cfg_path.parent.parent.parent).resolve()
-    )
-    if str(merged.get("project_root", ".")) != ".":
-        root = (root / str(merged["project_root"])).resolve()
-
-    data_root = (root / str(merged.get("data_root", "data"))).resolve()
-    cache_dir = (root / str(merged.get("cache_dir", "cache"))).resolve()
-    runs_dir = (root / str(merged.get("runs_dir", "runs"))).resolve()
-
-    raw_model = merged.get("model", {})
-    model_cfg = ModelConfig(
-        family=str(raw_model["family"]),
-        weights=str(raw_model["weights"]),
-        head_type=str(raw_model.get("head_type", "single_head")),
-        nc=int(raw_model["nc"]),
-        names=_normalize_names(raw_model.get("names", {})),
-    )
-
-    raw_train = merged.get("training", {})
-    raw_data = merged.get("data", {})
-    batch = int(raw_data.get("batch", raw_train.get("batch", 16)))
-    workers = int(raw_data.get("workers", raw_train.get("workers", 2)))
-
-    training_cfg = TrainingConfig(
-        epochs=int(raw_train.get("epochs", 30)),
-        imgsz=int(raw_train.get("imgsz", 640)),
-        batch=batch,
-        workers=workers,
-        amp=bool(raw_train.get("amp", True)),
-        optimizer=str(raw_train.get("optimizer", "AdamW")),
-        seed=int(raw_train.get("seed", 42)),
-        mosaic=float(raw_train.get("mosaic", 0.5)),
-        close_mosaic=int(raw_train.get("close_mosaic", 5)),
-        mixup=float(raw_train.get("mixup", 0.0)),
-        copy_paste=float(raw_train.get("copy_paste", 0.0)),
-        patience=int(raw_train.get("patience", 0)),
-        deterministic=bool(raw_train.get("deterministic", True)),
-        autobatch=bool(raw_train.get("autobatch", False)),
-    )
-
-    raw_source_classes = raw_data.get("source_classes", {})
-    source_classes: Dict[str, Tuple[int, ...]] = {
-        str(k).lower(): tuple(int(c) for c in v)
-        for k, v in raw_source_classes.items()
-    }
-    annotated_classes = tuple(int(c) for c in raw_data.get("annotated_classes", ()))
-
-    data_yaml_rel = Path(str(raw_data["yaml"]))
-    data_yaml_abs = (
-        data_yaml_rel if data_yaml_rel.is_absolute() else (root / data_yaml_rel).resolve()
-    )
-
-    data_cfg = DataConfig(
-        yaml_path=data_yaml_abs,
-        mode=str(raw_data.get("mode", "unified")),
-        source_tag=str(raw_data.get("source_tag", "unified_disjoint")),
-        batch=batch,
-        workers=workers,
-        annotated_classes=annotated_classes,
-        source_classes=source_classes,
-    )
-
-    raw_mask = merged.get("masking", {})
-    masking_cfg = MaskingConfig(
-        mode=str(raw_mask.get("mode", "source_aware_cls")),
-        alpha=float(raw_mask.get("alpha", 1.0)),
-        apply_dual_head=bool(
-            raw_mask.get("apply_dual_head", model_cfg.head_type == "dual_head_e2e")
-        ),
-    )
-
-    raw_loss_mask = merged.get("loss_masking", {})
-    raw_eval = merged.get("evaluation", {})
-    raw_resume = merged.get("resume", {})
-
-    config_sha = _sha256_file(cfg_path)
-    dataset_sha = compute_dataset_digest(data_root, extra_paths=[data_yaml_abs])
-
-    return RunConfig(
-        run_name=str(merged.get("run_name", cfg_path.stem)),
-        project_root=root,
-        data_root=data_root,
-        cache_dir=cache_dir,
-        runs_dir=runs_dir,
-        model=model_cfg,
-        data=data_cfg,
-        masking=masking_cfg,
-        training=training_cfg,
-        routing_priority=tuple(
-            str(x)
-            for x in raw_loss_mask.get(
-                "routing_priority", ("manifest", "path", "basename_fallback")
-            )
-        ),
-        strict_routing=bool(raw_loss_mask.get("strict_routing", True)),
-        apply_to_dual_head_branches=tuple(
-            str(x)
-            for x in raw_loss_mask.get(
-                "apply_to_dual_head_branches", ("one2many", "one2one")
-            )
-        ),
-        source_aware_test_scoring=bool(
-            raw_eval.get("source_aware_test_scoring", True)
-        ),
-        log_unmasked_spillover=bool(raw_eval.get("log_unmasked_spillover", True)),
-        atomic_epoch_commits=bool(raw_resume.get("atomic_epoch_commits", True)),
-        discard_orphan_tmp=bool(raw_resume.get("discard_orphan_tmp", True)),
-        require_contiguous_epochs=bool(
-            raw_resume.get("require_contiguous_epochs", True)
-        ),
-        config_sha256=config_sha,
-        dataset_sha256=dataset_sha,
-    )
