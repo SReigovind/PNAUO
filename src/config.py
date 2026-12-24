@@ -91,6 +91,44 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _find_specialist_yaml(folder: Path, preferred_names: Tuple[str, ...]) -> Optional[Path]:
+    if not folder.is_dir():
+        return None
+    for name in preferred_names:
+        cand = folder / name
+        if cand.is_file():
+            return cand.resolve()
+    yamls = sorted(list(folder.glob("*.yaml")) + list(folder.glob("*.yml")))
+    return yamls[0].resolve() if yamls else None
+
+
+def _resolve_specialist_dataset_yaml(
+    run_name: str,
+    configured_yaml: Path,
+    root: Path,
+    data_root: Path,
+) -> Path:
+    """Resolve specialist dataset YAML from PP22/ or UADSpecialist/ for expert_* runs."""
+    low = run_name.strip().lower()
+    folders: List[Tuple[Path, Tuple[str, ...]]] = []
+    if "pp22" in low:
+        folders = [
+            (data_root / "PP22", ("pp22.yaml", "dataset.yaml", "data.yaml")),
+            (root / "data" / "PP22", ("pp22.yaml", "dataset.yaml", "data.yaml")),
+        ]
+    elif "uad" in low:
+        folders = [
+            (data_root / "UADSpecialist", ("uad.yaml", "uad_specialist.yaml", "dataset.yaml", "data.yaml")),
+            (root / "data" / "UADSpecialist", ("uad.yaml", "uad_specialist.yaml", "dataset.yaml", "data.yaml")),
+        ]
+
+    for folder, names in folders:
+        found = _find_specialist_yaml(folder, names)
+        if found is not None:
+            return found
+    return configured_yaml
+
+
 def load_run_config(config_path: Path, project_root: Optional[Path] = None) -> RunConfig:
     cfg_path = config_path.resolve()
     root = (project_root or Path(".")).resolve()
@@ -103,15 +141,26 @@ def load_run_config(config_path: Path, project_root: Optional[Path] = None) -> R
 
     inferred_family = str(model_raw.get("family") or cfg_path.parent.name or "yolo11s")
     inferred_run_name = str(raw.get("run_name") or cfg_path.stem)
+    nc = int(model_raw.get("nc", 2))
+    is_specialist = inferred_run_name.startswith("expert_") or nc <= 1
 
     model_cfg = ModelConfig(
         family=inferred_family,
         weights=str(model_raw.get("weights") or f"{inferred_family}.pt"),
-        nc=int(model_raw.get("nc", 2)),
+        nc=nc,
     )
 
+    data_root = _resolve_path(raw.get("data_root", "data"), root)
     yaml_rel = data_raw.get("yaml_path") or data_raw.get("yaml") or "data/pnauo.yaml"
     yaml_path = _resolve_path(yaml_rel, root)
+    if is_specialist:
+        yaml_path = _resolve_specialist_dataset_yaml(
+            run_name=inferred_run_name,
+            configured_yaml=yaml_path,
+            root=root,
+            data_root=data_root,
+        )
+
     source_classes_raw = data_raw.get("source_classes") or {}
     source_classes = {
         str(k): [int(c) for c in (v or [])]
@@ -128,8 +177,8 @@ def load_run_config(config_path: Path, project_root: Optional[Path] = None) -> R
         optimizer=str(train_raw["optimizer"]) if train_raw.get("optimizer") else None,
     )
 
-    mask_enabled = bool(mask_raw.get("enabled", True))
-    alpha = float(mask_raw.get("alpha", 1.0))
+    mask_enabled = False if is_specialist else bool(mask_raw.get("enabled", True))
+    alpha = 1.0 if is_specialist else float(mask_raw.get("alpha", 1.0))
     apply_dual = bool(mask_raw.get("apply_dual_head", True))
     apply_branches = bool(
         mask_raw.get("apply_to_dual_head_branches", raw.get("apply_to_dual_head_branches", True))
@@ -142,7 +191,6 @@ def load_run_config(config_path: Path, project_root: Optional[Path] = None) -> R
         apply_to_dual_head_branches=apply_branches,
     )
 
-    data_root = _resolve_path(raw.get("data_root", "data"), root)
     priority_raw = raw.get("routing_priority") or ("pp22", "uad")
     routing_priority = tuple(str(x) for x in priority_raw)
 
@@ -194,8 +242,9 @@ def resolve_dataset_yaml_to_cache(
     run_name: str,
     model_family: str,
     project_root: Optional[Path] = None,
+    cache_tag: str = "",
 ) -> Path:
-    """Write a cached dataset YAML with absolute paths so Ultralytics never falls back to project_root."""
+    """Write a cached dataset YAML with absolute paths and hash-suffixed filename."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     if not dataset_yaml.is_file():
         return dataset_yaml
@@ -225,6 +274,8 @@ def resolve_dataset_yaml_to_cache(
         if isinstance(val, str) and val:
             data[split_key] = _resolve_split_target(val, yaml_dir, base_dir, root)
 
-    out_path = cache_dir / f"dataset_{model_family}_{run_name}.yaml"
+    digest_src = f"{dataset_yaml.resolve()}|{_file_sha256(dataset_yaml)}|{cache_tag}"
+    short_hash = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:8]
+    out_path = cache_dir / f"dataset_{model_family}_{run_name}_{short_hash}.yaml"
     out_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return out_path

@@ -13,7 +13,7 @@ Interactive TUI orchestrator for PNAUO.
     Actions: Shift+P (probe), Shift+M (live mem of selected UUID),
              Shift+O (toggle verbose/compact child output),
              Shift+S (smoke/real run), Shift+V (verify),
-             Shift+T (train), Shift+E (eval), Shift+B (bench),
+             Shift+T (train), Shift+L (train all runs sequentially), Shift+E (eval), Shift+B (bench),
              Shift+X (export), Shift+K (kill), Shift+R (restart),
              Shift+A (clear actions pane), Shift+C (clear output pane),
              Shift+Y (copy/export output pane), Shift+Q (quit)
@@ -76,14 +76,19 @@ _ANSI_CSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 _ANSI_OSC_RE = re.compile(r"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)")
 _CARET_CSI_RE = re.compile(r"\^\[\[[0-?]*[ -/]*[@-~]")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0B-\x1F\x7F]")
+_SCAN_LINE_RE = re.compile(r"^\s*(?:train|val|test)\s*:\s*Scanning\b", re.IGNORECASE)
+_SCAN_SPLIT_RE = re.compile(r"^\s*(train|val|test)\s*:\s*Scanning\b", re.IGNORECASE)
 _PROGRESS_HINT_RE = re.compile(
     r"(\b\d{1,3}%\s*\|)|(\b\d+/\d+\s*\[)|(\b\d+\.\d+it/s|\bs/it\b)|"
-    r"(<\d{1,2}:\d{2})|([????]{3,})|(\bClass\s+Images\s+Instances)",
+    r"(<\d{1,2}:\d{2})|([????]{3,})|(\bClass\s+Images\s+Instances)|"
+    r"(^\d+/\d+\s+\d+(?:\.\d+)?[GMK]?\b)|(^\s*all\s+\d+\s+\d+)|"
+    r"(^\s*(?:train|val|test)\s*:\s*Scanning\b)",
     re.IGNORECASE,
 )
+_TRAIN_ROW_RE = re.compile(r"^\d+/\d+\s+\d+(?:\.\d+)?[gmk]?\b", re.IGNORECASE)
 _COMPACT_DROP_RE = re.compile(
     r"^(Ultralytics\b|YOLO\d+[a-z]*\s+summary|Model summary|Transferred\s+\d+|"
-    r"optimizer:|lr:|alb:|Plotting labels|freezing layer|train: Scanning|val: Scanning|"
+    r"optimizer:|lr:|alb:|Plotting labels|freezing layer|"
     r"AMP: checks passed|New https://|WARNING ?? Ultralytics)",
     re.IGNORECASE,
 )
@@ -233,6 +238,9 @@ class TuiOrchestrator:
         self.active_procs: List[subprocess.Popen[Any]] = []
         self.worker_thread: Optional[threading.Thread] = None
         self.busy_label: Optional[str] = None
+
+        self.mem_lock = threading.Lock()
+        self.mem_thread: Optional[threading.Thread] = None
 
         self.lease_data: Dict[str, Any] = {}
         self.probe_locked: bool = False
@@ -460,27 +468,30 @@ class TuiOrchestrator:
             self.logger.log("WARN", msg)
             return
 
-        def _mem_job() -> None:
-            stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
-            summary = self._query_selected_uuid_memory(uuid_val)
-            if summary is not None:
-                line = f"{summary} @{stamp}Z"
-                with self.state_lock:
-                    self.mem_summary = line
-                    self.last_error = ""
-                    self.last_status = "mem check ok"
-                self.logger.log("MEM", f"{uuid_val} -> {line}")
-            else:
-                line = f"unavailable @{stamp}Z"
-                with self.state_lock:
-                    self.mem_summary = line
-                    self.last_status = "mem check unavailable"
-                self.logger.log(
-                    "WARN",
-                    f"Live GPU memory unavailable for {uuid_val} (nvidia-smi MIG table parse failed).",
-                )
+        with self.mem_lock:
+            if self.mem_thread is not None and self.mem_thread.is_alive():
+                return
 
-        self._start_worker("mem_check", _mem_job)
+            def _mem_job() -> None:
+                stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                summary = self._query_selected_uuid_memory(uuid_val)
+                if summary is not None:
+                    line = f"{summary} @{stamp}Z"
+                    with self.state_lock:
+                        self.mem_summary = line
+                    self.logger.log("MEM", f"{uuid_val} -> {line}")
+                else:
+                    line = f"unavailable @{stamp}Z"
+                    with self.state_lock:
+                        self.mem_summary = line
+                    self.logger.log(
+                        "WARN",
+                        f"Live GPU memory unavailable for {uuid_val} (nvidia-smi MIG table parse failed).",
+                    )
+
+            t = threading.Thread(target=_mem_job, daemon=True)
+            self.mem_thread = t
+            t.start()
 
     def terminate_all_children(self, grace_sec: float = 3.0) -> int:
         with self.state_lock:
@@ -536,13 +547,22 @@ class TuiOrchestrator:
 
     @staticmethod
     def _progress_stage_key(cleaned: str) -> str:
+        scan_match = _SCAN_SPLIT_RE.match(cleaned)
+        if scan_match:
+            return f"scan:{scan_match.group(1).lower()}"
+
+        low = cleaned.lower()
+        if _TRAIN_ROW_RE.match(cleaned):
+            return "ultralytics_train"
+        if low.startswith("all ") or "class images instances" in low:
+            return "ultralytics_val"
         prefix = cleaned.split("|", 1)[0]
-        prefix = re.sub(r"\d+(?:\.\d+)?\s*(?:G|GB|MiB|MB)", "MEM", prefix)
+        prefix = re.sub(r"\d+(?:\.\d+)?\s*(?:g|gb|mib|mb)", "mem", prefix, flags=re.IGNORECASE)
         prefix = re.sub(r"\d+(?:\.\d+)?", "#", prefix)
-        return prefix.strip()[:48]
+        return f"bar:{prefix.strip()[:36]}"
 
     def _ingest_child_chunk(self, chunk: str) -> None:
-        """Collapse tqdm/Ultralytics progress ticks onto one line in Output; keep all ticks in transcript."""
+        """Collapse tqdm/Ultralytics scanning and training progress ticks onto one line."""
         if not chunk:
             return
         segments = chunk.split("\r")
@@ -620,7 +640,6 @@ class TuiOrchestrator:
             except Exception:
                 continue
 
-        # Best-effort OSC 52 clipboard fallback for terminals that support it.
         try:
             b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
             if len(b64) <= 250_000:
@@ -635,6 +654,67 @@ class TuiOrchestrator:
             f"Copied {len(lines)} output lines ({', '.join(copied_via)}) -> {out_file}",
         )
 
+    def _execute_command(self, label: str, argv: List[str]) -> bool:
+        """Run one child command synchronously inside the current worker."""
+        self._append_output(f"=== {label} ===")
+        self._append_output(f"$ {' '.join(argv)}")
+        self.logger.log("INFO", f"START {label}")
+        rc = 1
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(self.project_root),
+                env=self._child_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            with self.state_lock:
+                self.active_procs.append(proc)
+
+            if proc.stdout is not None:
+                buf: List[str] = []
+                while True:
+                    ch = proc.stdout.read(1)
+                    if ch == "":
+                        if buf:
+                            self._ingest_child_chunk("".join(buf))
+                        break
+                    if ch == "\n":
+                        self._ingest_child_chunk("".join(buf))
+                        buf.clear()
+                    else:
+                        buf.append(ch)
+            rc = proc.wait()
+        except Exception as exc:
+            err = f"{label} failed: {exc}"
+            self._append_output(f"[ERROR] {err}")
+            with self.state_lock:
+                self.last_error = err
+                self.last_status = f"error: {label}"
+            self.logger.log("ERROR", err)
+            return False
+        finally:
+            with self.state_lock:
+                self.active_procs = [p for p in self.active_procs if p.poll() is None]
+
+        if rc == 0:
+            with self.state_lock:
+                self.last_status = f"ok: {label}"
+            self.logger.log("INFO", f"DONE {label} (rc=0)")
+            self._append_output("")
+            return True
+
+        err = f"{label} exited with code {rc}"
+        with self.state_lock:
+            self.last_error = err
+            self.last_status = f"error: {label} (rc={rc})"
+        self.logger.log("ERROR", err)
+        self._append_output("")
+        return False
+
     def start_command(self, label: str, argv: List[str], needs_gpu: bool) -> None:
         if needs_gpu and not self._has_active_gpu_lease():
             msg = f"Blocked {label}: probe first (Shift+P)."
@@ -644,64 +724,67 @@ class TuiOrchestrator:
             self.logger.log("WARN", msg)
             return
 
-        def _cmd_job() -> None:
-            self._append_output(f"=== {label} ===")
-            self._append_output(f"$ {' '.join(argv)}")
-            self.logger.log("INFO", f"START {label}")
-            rc = 1
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=str(self.project_root),
-                    env=self._child_env(),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=True,
-                )
-                with self.state_lock:
-                    self.active_procs.append(proc)
+        self._start_worker(label, lambda: self._execute_command(label, argv))
 
-                if proc.stdout is not None:
-                    buf: List[str] = []
-                    while True:
-                        ch = proc.stdout.read(1)
-                        if ch == "":
-                            if buf:
-                                self._ingest_child_chunk("".join(buf))
-                            break
-                        if ch == "\n":
-                            self._ingest_child_chunk("".join(buf))
-                            buf.clear()
-                        else:
-                            buf.append(ch)
-                rc = proc.wait()
-            except Exception as exc:
-                err = f"{label} failed: {exc}"
-                self._append_output(f"[ERROR] {err}")
-                with self.state_lock:
-                    self.last_error = err
-                    self.last_status = f"error: {label}"
-                self.logger.log("ERROR", err)
-                return
-            finally:
-                with self.state_lock:
-                    self.active_procs = [p for p in self.active_procs if p.poll() is None]
+    def start_all_runs_sequentially(self) -> None:
+        """Train every configured run for the currently selected model, in order."""
+        if not self._has_active_gpu_lease():
+            msg = "Blocked train-all: probe first (Shift+P)."
+            with self.state_lock:
+                self.last_error = msg
+                self.last_status = "blocked (no lease)"
+            self.logger.log("WARN", msg)
+            return
 
-            if rc == 0:
-                with self.state_lock:
-                    self.last_status = f"ok: {label}"
-                self.logger.log("INFO", f"DONE {label} (rc=0)")
-            else:
-                err = f"{label} exited with code {rc}"
-                with self.state_lock:
-                    self.last_error = err
-                    self.last_status = f"error: {label} (rc={rc})"
-                self.logger.log("ERROR", err)
-            self._append_output("")
+        model = MODELS[self.model_idx]
+        smoke = self.smoke_mode
+        py = sys.executable
+        run_names = [name for name, _ in RUN_SPECS]
 
-        self._start_worker(label, _cmd_job)
+        def _sequence_job() -> None:
+            self.logger.log(
+                "INFO",
+                f"Sequential training started: model={model}, runs={len(run_names)}, "
+                f"mode={'SMOKE' if smoke else 'REAL'}.",
+            )
+            self._append_output(
+                f"=== SEQUENTIAL TRAINING: {model} ({'SMOKE' if smoke else 'REAL'}) ==="
+            )
+            for index, run_name in enumerate(run_names, start=1):
+                cfg = self.project_root / "configs" / model / f"{run_name}.yaml"
+                label = f"train {model}/{run_name} [{index}/{len(run_names)}]"
+                if not cfg.is_file():
+                    err = f"Missing config for sequential run: {cfg}"
+                    self._append_output(f"[ERROR] {err}")
+                    with self.state_lock:
+                        self.last_error = err
+                        self.last_status = "sequential training stopped (missing config)"
+                    self.logger.log("ERROR", err)
+                    return
+
+                argv = [
+                    py, "scripts/train.py", "--config", str(cfg),
+                    "--mig-lease", str(self.lease_path),
+                ]
+                if smoke:
+                    argv.append("--smoke")
+                if not self._execute_command(label, argv):
+                    self._append_output(
+                        f"[SEQUENCE STOPPED] {run_name} failed; later runs were not started."
+                    )
+                    self.logger.log(
+                        "ERROR",
+                        f"Sequential training stopped at {run_name}; remaining runs skipped.",
+                    )
+                    return
+
+            with self.state_lock:
+                self.last_status = f"sequential training complete: {model}"
+                self.last_error = ""
+            self.logger.log("INFO", f"Sequential training completed: model={model}.")
+            self._append_output(f"=== ALL {len(run_names)} RUNS COMPLETED: {model} ===")
+
+        self._start_worker(f"train all {model}", _sequence_job)
 
     def _current_config_path(self) -> Path:
         model = MODELS[self.model_idx]
@@ -965,6 +1048,7 @@ class TuiOrchestrator:
             (f"S:{'Smoke' if self.smoke_mode else 'Real'}", colors["accent"]),
             ("V:Verify", 0),
             ("T:Train", 0),
+            ("L:Train ALL", colors["accent"]),
             ("E:Eval", 0),
             ("B:Bench", 0),
             ("X:Export", 0),
@@ -1064,6 +1148,8 @@ class TuiOrchestrator:
                 self.smoke_mode = not self.smoke_mode
                 mode_name = "SMOKE (1ep)" if self.smoke_mode else "REAL RUN"
                 self.logger.log("INFO", f"Execution mode switched to {mode_name}.")
+            elif ch == ord("L"):
+                self.start_all_runs_sequentially()
             elif ch == ord("K"):
                 self.terminate_all_children()
             elif ch == ord("A"):

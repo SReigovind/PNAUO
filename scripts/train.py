@@ -6,6 +6,12 @@ Run from the PNAUO/ project root to train a single PNAUO configuration.
 - Real runs: ResumeManager under runs/<model>/<run>/
 - Smoke runs (--smoke): isolated 1-epoch runs under runs/_smoke/<model>/<run>_<UTC>/
   with resume explicitly disabled.
+- Architecture-aware loss masking:
+  - yolo11s -> YOLO11LossMasker (v8DetectionLoss)
+  - yolo26s -> YOLO26LossMasker (E2ELoss: one2many.bce, one2one.bce)
+  - Specialist runs (expert_* or nc <= 1) -> masking disabled
+- Wraps raw_model.criterion (where Ultralytics 8.4 DetectionModel.loss() executes)
+  and keeps trainer.criterion synced.
 """
 
 from __future__ import annotations
@@ -16,14 +22,24 @@ import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.config import RunConfig, load_run_config, resolve_dataset_yaml_to_cache
-from src.loss_mask import SourceAwareLossMasker, build_loss_masking_callback
+from src.loss_mask import (
+    _BaseSourceAwareLossMasker,
+    _MaskedCriterionWrapper,
+    build_loss_masker_for_model,
+    build_loss_masking_callback,
+)
 from src.manifest_router import ManifestRouter
 from src.metrics_io import rebuild_epoch_history_csv, write_json
 from src.resume_io import ResumeManager
@@ -95,8 +111,80 @@ def _extract_metrics(trainer: Any) -> Dict[str, float]:
     return metrics
 
 
+def _load_yaml_class_names(yaml_path: Path) -> Optional[List[str]]:
+    if yaml is None or not yaml_path.is_file():
+        return None
+    try:
+        data = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        names = data.get("names")
+        if isinstance(names, dict):
+            return [str(names[k]) for k in sorted(names.keys(), key=lambda x: int(x))]
+        if isinstance(names, list):
+            return [str(x) for x in names]
+    except Exception:
+        return None
+    return None
+
+
+def _unwrap_model(model: Any) -> Any:
+    return getattr(model, "module", model) if model is not None else None
+
+
+def _ensure_criterion_wrapped(
+    trainer: Any,
+    masker: _BaseSourceAwareLossMasker,
+    stage: str,
+    logged_ids: set[int],
+) -> None:
+    if not masker.enabled:
+        return
+
+    raw_model = _unwrap_model(getattr(trainer, "model", None))
+    if raw_model is None:
+        return
+
+    crit = getattr(raw_model, "criterion", None)
+    if crit is None:
+        crit = getattr(trainer, "criterion", None)
+    if crit is None and hasattr(raw_model, "init_criterion"):
+        crit = raw_model.init_criterion()
+        raw_model.criterion = crit
+
+    if crit is None:
+        return
+
+    if not isinstance(crit, _MaskedCriterionWrapper):
+        wrapped = masker.wrap_criterion(crit)
+        raw_model.criterion = wrapped
+        trainer.criterion = wrapped
+        wid = id(wrapped)
+        if wid not in logged_ids:
+            logged_ids.add(wid)
+            bce_targets = masker.find_bce_targets(getattr(wrapped, "base_criterion", wrapped))
+            print(
+                f"[loss_mask] Wrapped model.criterion at {stage} "
+                f"(masker={masker.family_tag}, id={wid}, bce_targets={len(bce_targets)})"
+            )
+    else:
+        if getattr(raw_model, "criterion", None) is not crit:
+            raw_model.criterion = crit
+        if getattr(trainer, "criterion", None) is not crit:
+            trainer.criterion = crit
+
+
+def _get_mask_stats(trainer: Any) -> Optional[Dict[str, Any]]:
+    raw_model = _unwrap_model(getattr(trainer, "model", None))
+    for obj in (raw_model, trainer):
+        criterion = getattr(obj, "criterion", None) if obj is not None else None
+        if isinstance(criterion, _MaskedCriterionWrapper):
+            return criterion.consume_epoch_mask_stats()
+    criterion = getattr(trainer, "criterion", None)
+    return getattr(criterion, "last_mask_stats", None)
+
+
 def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
     is_smoke = bool(args.smoke)
+    is_specialist = cfg.run_name.startswith("expert_") or cfg.model.nc <= 1
     target_epochs = (
         1
         if is_smoke
@@ -116,14 +204,18 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
     else:
         run_dir = cfg.run_dir
         resume_mgr = ResumeManager(run_dir=run_dir)
-        plan = resume_mgr.plan(target_epochs=target_epochs)
+        plan = resume_mgr.prepare_resume(target_epochs=target_epochs)
         if len(plan.committed_epochs) >= target_epochs and not args.force:
             print(
                 f"[train] {cfg.model.family}/{cfg.run_name} already has "
                 f"{len(plan.committed_epochs)}/{target_epochs} committed epochs. Skipping."
             )
             return
-        resume_from = plan.resume_ckpt
+        resume_from = plan.last_ckpt if plan.can_resume_weights else None
+
+    mask_cfg = cfg.masking
+    mask_enabled = False if is_specialist else bool(getattr(mask_cfg, "enabled", True))
+    alpha_val = 1.0 if is_specialist else float(getattr(mask_cfg, "alpha", 1.0))
 
     resolved_yaml = resolve_dataset_yaml_to_cache(
         dataset_yaml=cfg.data.yaml_path,
@@ -131,7 +223,9 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
         run_name=cfg.run_name,
         model_family=cfg.model.family,
         project_root=cfg.project_root,
+        cache_tag=f"mask={int(mask_enabled)}:alpha={alpha_val}",
     )
+    class_names = _load_yaml_class_names(resolved_yaml)
 
     router = ManifestRouter(
         data_root=cfg.data_root,
@@ -140,11 +234,11 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
         strict=cfg.strict_routing,
     )
 
-    mask_cfg = cfg.masking
-    masker = SourceAwareLossMasker(
+    masker = build_loss_masker_for_model(
+        model_family=cfg.model.family,
         router=router,
         nc=cfg.model.nc,
-        alpha=float(getattr(mask_cfg, "alpha", 1.0)),
+        alpha=alpha_val,
         mode=str(getattr(mask_cfg, "mode", "cls_weight")),
         apply_dual_head=bool(getattr(mask_cfg, "apply_dual_head", True)),
         apply_to_dual_head_branches=bool(
@@ -154,7 +248,8 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
                 getattr(cfg, "apply_to_dual_head_branches", True),
             )
         ),
-        enabled=bool(getattr(mask_cfg, "enabled", True)),
+        enabled=mask_enabled,
+        class_names=class_names,
     )
 
     from ultralytics import YOLO  # type: ignore
@@ -166,19 +261,51 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
 
     epochs_dir = run_dir / "epochs"
     epochs_dir.mkdir(parents=True, exist_ok=True)
-    epoch_records = []
+    epoch_records: List[Dict[str, Any]] = []
+    logged_wrapper_ids: set[int] = set()
+
+    def _on_train_start_sync(trainer: Any) -> None:
+        build_loss_masking_callback(masker)(trainer)
+        _ensure_criterion_wrapped(trainer, masker, "on_train_start", logged_wrapper_ids)
+
+    def _on_fit_epoch_start(trainer: Any) -> None:
+        _ensure_criterion_wrapped(trainer, masker, "on_fit_epoch_start", logged_wrapper_ids)
+
+    def _on_train_batch_start(trainer: Any) -> None:
+        _ensure_criterion_wrapped(trainer, masker, "on_train_batch_start", logged_wrapper_ids)
 
     def _on_fit_epoch_end(trainer: Any) -> None:
         epoch_num = int(getattr(trainer, "epoch", 0)) + 1
         losses = _extract_losses(trainer)
         metrics = _extract_metrics(trainer)
-        payload = {
+        raw_model = _unwrap_model(getattr(trainer, "model", None))
+        model_crit = getattr(raw_model, "criterion", None) if raw_model is not None else None
+        trainer_crit = getattr(trainer, "criterion", None)
+        crit = model_crit if isinstance(model_crit, _MaskedCriterionWrapper) else trainer_crit
+        is_wrapper = isinstance(crit, _MaskedCriterionWrapper)
+        mask_stats = _get_mask_stats(trainer)
+
+        if is_specialist:
+            assert not isinstance(model_crit, _MaskedCriterionWrapper) and not isinstance(
+                trainer_crit, _MaskedCriterionWrapper
+            ), "Specialist run must not wrap criterion with _MaskedCriterionWrapper."
+
+        if mask_stats is not None:
+            print(
+                f"[loss_mask] epoch={epoch_num} is_wrapper={is_wrapper} "
+                f"id={id(crit)} last_mask_stats={mask_stats}"
+            )
+
+        payload: Dict[str, Any] = {
             "epoch": epoch_num,
             "committed_utc": datetime.now(timezone.utc).isoformat(),
             "smoke": is_smoke,
             "losses": losses,
             "metrics": metrics,
         }
+        if mask_stats is not None:
+            payload["mask_stats"] = mask_stats
+
         write_json(epochs_dir / f"epoch_{epoch_num:03d}.json", payload)
         epoch_records.append(payload)
         rebuild_epoch_history_csv(epoch_records, run_dir / "epoch_history.csv")
@@ -188,23 +315,25 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
             weights_dir = save_dir / "weights"
             last_pt = weights_dir / "last.pt"
             best_pt = weights_dir / "best.pt"
-            if last_pt.is_file():
-                resume_mgr.commit_epoch(
-                    epoch=epoch_num,
-                    last_ckpt=last_pt,
-                    best_ckpt=best_pt if best_pt.is_file() else None,
-                    metrics=metrics,
-                )
+            resume_mgr.commit_epoch(
+                epoch=epoch_num,
+                metrics=metrics,
+                losses=losses,
+                last_checkpoint_src=last_pt if last_pt.is_file() else None,
+                best_checkpoint_src=best_pt if best_pt.is_file() else None,
+                extra={"save_dir": str(save_dir)},
+            )
 
-    mask_cb = build_loss_masking_callback(masker)
-    model.add_callback("on_train_start", mask_cb)
+    model.add_callback("on_train_start", _on_train_start_sync)
+    model.add_callback("on_fit_epoch_start", _on_fit_epoch_start)
+    model.add_callback("on_train_batch_start", _on_train_batch_start)
     model.add_callback("on_fit_epoch_end", _on_fit_epoch_end)
 
     if resume_mgr is not None:
         resume_mgr.write_state(
             status="running",
+            total_epochs=target_epochs,
             extra={
-                "target_epochs": target_epochs,
                 "config_sha256": cfg.config_sha256,
                 "dataset_sha256": cfg.dataset_sha256,
             },
@@ -233,8 +362,8 @@ def run_training(cfg: RunConfig, args: argparse.Namespace) -> None:
     if resume_mgr is not None:
         resume_mgr.write_state(
             status="completed",
+            total_epochs=target_epochs,
             extra={
-                "target_epochs": target_epochs,
                 "epoch_history_csv": str(run_dir / "epoch_history.csv"),
             },
         )
